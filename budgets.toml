@@ -1,6 +1,6 @@
-# UI budget, measured with a small test index (--roots); the full-machine index adds
-# roughly 40-70 bytes per file (see README).
+# Measured with a small index: the full one adds about 120 bytes per file on the drives (see README).
 [startup]
+args = ['--roots', 'C:\Windows\Fonts']
 cold_start_ms = 60
 idle_private_mb = 6.0
 exe_size_mb = 1.5

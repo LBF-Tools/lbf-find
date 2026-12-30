@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 — unreleased
+## 0.1.0 — 2026-12-30
 
 - Query service for other tools (`lbf_ipc::find`: search under a folder, folder sizes) while LBF Find runs.
 - Optional indexing service (`--install-service` / `--uninstall-service`, runs as `--service`): FSCTL_ENUM_USN_DATA listing of
