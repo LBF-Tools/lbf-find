@@ -6,8 +6,14 @@ col-folder = Folder
 col-size = Size
 col-modified = Modified
 indexing = Indexing… { $count } items
-indexed = { $count } items
-results = { $count } results in { $ms } ms
+indexed = { $n ->
+    [one] 1 item
+   *[other] { $count } items
+}
+results = { $n ->
+    [one] 1 result
+   *[other] { $count } results
+} in { $ms } ms
 query-help = Filters: ext: type: size: dm: path: file: folder:  ·  a|b = either  ·  !word = without  ·  * ? wildcards
 open = Open
 open-folder = Open folder
@@ -38,3 +44,4 @@ menu-service = Fast indexing service…
 service-install-ask = Install the LBF Find indexing service?
     It reads the file tables of your NTFS drives, so the index is ready in about a second instead of a full scan. It runs in the background as a Windows service and needs administrator rights once, to install. Other users' private folders stay hidden.
 service-remove-ask = Remove the LBF Find indexing service? Find will scan folders itself again.
+gone = No longer there: { $path }

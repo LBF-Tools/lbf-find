@@ -11,3 +11,11 @@
 - Virtual result list (millions of rows), open / open folder / copy path / copy name / preview with LBF Glance, global hotkey, tray, start with Windows, English and Persian UI.
 - Launcher mode (Alt+Space): apps (AppsFolder), ~40 Settings pages (en+fa names), system commands, lbf-calc-core calculations, files, web search; prefix/word/initials ranking with launch-count learning.
 - Not yet: live USN-journal updates from the service (folder watching is used), raw-MFT sizes, regex, Explorer context menu hosting, launcher plugins.
+- Checked before the first release (2026-12-30), fixed: changes made while the index was being built were missed; when Windows
+  reported lost changes, nothing was done about it (now the index is built again); files whose names differ only in accents
+  or in Persian and Arabic letters were mixed up; excluding `Temp` also hid `Template`; a damaged index file crashed every
+  start; dates were in UTC; large folders that arrive at once no longer hold up searches.
+- Results of an earlier index can no longer point to other files; a file that is gone is reported; `docs\report` searches
+  the path; a silent program can no longer block the query service.
+- 60,000 files created at once: all in the index 0.2 s after the last one. 1.8 million files: 11 s for the first index.
+- The indexing service is not offered by default until it has been tried on more computers.

@@ -127,6 +127,9 @@ impl Query {
                 Term::FilesOnly
             } else if lower == "folder:" {
                 Term::FoldersOnly
+            } else if tok.contains('\\') && !tok.contains(['*', '?']) {
+                // No name has a backslash: "docs\report" means the path.
+                Term::Path(fold(&tok))
             } else if tok.contains(['*', '?']) {
                 Term::Glob(fold(&tok))
             } else {

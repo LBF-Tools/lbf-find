@@ -3,9 +3,10 @@
 
 use crate::index::{self, BuildProgress, DIR, Index, Shared};
 use crate::query::{self, Query};
-use crate::{TOOL, WINDOW_CLASS, watcher};
+use crate::watcher::{self, Watch};
+use crate::{TOOL, WINDOW_CLASS};
 use lbf_core::{AppPaths, settings as cfg};
-use lbf_i18n::{Arg, format_size, num, tr, tr_args};
+use lbf_i18n::{Arg, count, format_size, num, tr, tr_args};
 use lbf_ui::dialogs::{self, Icon};
 use lbf_ui::hotkey::{self, Hotkey};
 use lbf_ui::layout::Rect;
@@ -64,6 +65,8 @@ const M_EXIT: u16 = 999;
 struct Settings {
     /// Path prefixes never indexed (empty by default: everything is indexed).
     exclude: Vec<String>,
+    /// Offer the indexing service in the tray menu. Off until it has been tried on more computers.
+    offer_service: bool,
 }
 
 struct Ui {
@@ -86,10 +89,13 @@ struct App {
     filling: bool,
     building: Option<Arc<BuildProgress>>,
     results: Vec<u32>,
+    /// The index the results belong to ([`Index::epoch`]).
+    results_epoch: u64,
     last_ms: f64,
     seen_changes: u64,
-    changes: Arc<AtomicU64>,
-    overflow: Arc<AtomicU64>,
+    watch: Arc<Watch>,
+    seen_lost: u64,
+    built: Option<Instant>,
     search_tx: Option<Sender<String>>,
     generation: Arc<AtomicU64>,
     ui: Option<Ui>,
@@ -126,10 +132,12 @@ pub fn run(paths: AppPaths, args: Vec<String>) {
         ipc_stop: None,
         building: None,
         results: vec![],
+        results_epoch: 0,
         last_ms: 0.0,
         seen_changes: 0,
-        changes: Arc::new(AtomicU64::new(0)),
-        overflow: Arc::new(AtomicU64::new(0)),
+        watch: Arc::default(),
+        seen_lost: 0,
+        built: None,
         search_tx: None,
         generation: Arc::new(AtomicU64::new(0)),
         ui: None,
@@ -165,13 +173,12 @@ fn format_date(ft: u64) -> String {
     if ft == 0 {
         return String::new();
     }
-    let jdn = 2_305_814 + (ft / 10_000_000 / 86_400) as i64;
+    let Some((y, m, d)) = lbf_win::fileinfo::local_date(ft) else { return String::new() };
     if lbf_i18n::lang() == "fa" {
-        let d = lbf_calendar::jdn_to_jalali(jdn);
-        num(format!("{}/{:02}/{:02}", d.year, d.month, d.day))
+        let j = lbf_calendar::jdn_to_jalali(lbf_calendar::gregorian_to_jdn(lbf_calendar::Date::new(y, m, d)));
+        num(format!("{}/{:02}/{:02}", j.year, j.month, j.day))
     } else {
-        let d = lbf_calendar::jdn_to_gregorian(jdn);
-        format!("{}-{:02}-{:02}", d.year, d.month, d.day)
+        format!("{y}-{m:02}-{d:02}")
     }
 }
 
@@ -193,6 +200,23 @@ impl App {
 
     /// Loads the snapshot (instant results), then rebuilds in the background.
     fn start_index(&mut self, w: Win, use_snapshot: bool) {
+        if self.building.is_some() {
+            return;
+        }
+        self.watch.hold();
+        self.seen_lost = self.watch.lost.load(Ordering::Relaxed);
+        // Recording must have begun before the first folder is read.
+        let mut started = None;
+        if !self.watching {
+            self.watching = true;
+            let (tx, rx) = channel();
+            for r in self.roots.clone() {
+                let (i, k, tx) = (Arc::clone(&self.index), Arc::clone(&self.watch), tx.clone());
+                std::thread::spawn(move || watcher::watch(r, i, k, tx));
+            }
+            started = Some(rx);
+        }
+        let watch = Arc::clone(&self.watch);
         let snap = self.snapshot_file();
         let roots = self.roots.clone();
         let exclude = self.settings.exclude.clone();
@@ -201,16 +225,24 @@ impl App {
         let ui = w.handle();
         let (shared, custom) = (Arc::clone(&self.index), self.custom_roots);
         std::thread::spawn(move || {
+            if let Some(rx) = started {
+                while rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok() {}
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
             let threads = std::thread::available_parallelism().map(|n| n.get().min(8)).unwrap_or(4);
             // The indexing service, when installed and covering exactly these drives: searchable in about a second.
             if !custom
                 && crate::service::service_pid().is_some()
-                && let Some(idx) = crate::service::fetch(crate::service::PIPE, 3000, true)
+                && let Some(mut idx) = crate::service::fetch(crate::service::PIPE, 3000, true)
                 && roots_match(&idx, &roots)
             {
-                if let Ok(mut cur) = shared.write() {
-                    *cur = idx;
+                idx.exclude = index::lower_prefixes(&exclude);
+                for e in &exclude {
+                    if let Some(i) = idx.lookup(std::path::Path::new(e.trim_end_matches('\\'))) {
+                        idx.remove(i);
+                    }
                 }
+                watch.release(&shared, idx);
                 ui.signal(MSG_INDEX_SHARED, 0);
                 index::fill_details(&shared, threads, &progress);
                 if let Some(d) = snap.parent() {
@@ -225,14 +257,19 @@ impl App {
             let mut hint = (0, 0, 0);
             if use_snapshot && let Some(idx) = Index::load(&snap) {
                 hint = (idx.entries.len(), idx.names.len(), idx.folded.len());
-                ui.post(MSG_INDEX, (idx, false));
+                if let Ok(mut cur) = shared.write() {
+                    let epoch = cur.epoch + 1;
+                    *cur = Index { epoch, ..idx };
+                }
+                ui.signal(MSG_INDEX, 0);
             }
             let idx = index::build(&roots, &exclude, threads, &progress, hint);
             if let Some(d) = snap.parent() {
                 let _ = std::fs::create_dir_all(d);
             }
             let _ = idx.save(&snap);
-            ui.post(MSG_INDEX, (idx, true));
+            watch.release(&shared, idx);
+            ui.signal(MSG_INDEX, 1);
         });
         w.set_timer(TIMER_TICK, 300);
     }
@@ -250,8 +287,8 @@ impl App {
                 let g = generation.load(Ordering::Relaxed);
                 let t = Instant::now();
                 let parsed = Query::parse(&q, query::now_filetime());
-                let res = if parsed.is_empty() { Vec::new() } else { index.read().map(|idx| parsed.run(&idx)).unwrap_or_default() };
-                ui.post(MSG_RESULTS, (g, res, t.elapsed().as_secs_f64() * 1000.0));
+                let (epoch, res) = index.read().map(|idx| (idx.epoch, if parsed.is_empty() { Vec::new() } else { parsed.run(&idx) })).unwrap_or_default();
+                ui.post(MSG_RESULTS, (g, epoch, res, t.elapsed().as_secs_f64() * 1000.0));
             }
         });
         self.search_tx = Some(tx);
@@ -268,17 +305,24 @@ impl App {
         let Some(ui) = &self.ui else { return };
         let live = self.index.read().map(|i| i.live).unwrap_or(0);
         let mut s = if self.filling {
-            tr_args("indexed-filling", &[("count", Arg::Str(num(live)))])
+            tr_args("indexed-filling", &[("count", Arg::Str(count(live as u64)))])
         } else if !self.ready {
             let n = self.building.as_ref().map(|b| b.items.load(Ordering::Relaxed)).unwrap_or(0);
-            tr_args("indexing", &[("count", Arg::Str(num(n.max(live as u64))))])
+            tr_args("indexing", &[("count", Arg::Str(count(n.max(live as u64))))])
         } else {
-            tr_args("indexed", &[("count", Arg::Str(num(live)))])
+            tr_args("indexed", &[("n", Arg::from(live)), ("count", Arg::Str(count(live as u64)))])
         };
         if !ui.search.text().is_empty() {
             s = format!(
                 "{s} · {}",
-                tr_args("results", &[("count", Arg::Str(num(self.results.len()))), ("ms", Arg::Str(num(format!("{:.0}", self.last_ms.max(1.0)))))])
+                tr_args(
+                    "results",
+                    &[
+                        ("n", Arg::from(self.results.len())),
+                        ("count", Arg::Str(count(self.results.len() as u64))),
+                        ("ms", Arg::Str(num(format!("{:.0}", self.last_ms.max(1.0)))))
+                    ]
+                )
             );
         } else if self.ready {
             s = format!("{s} · {}", tr("query-help"));
@@ -288,14 +332,20 @@ impl App {
 
     fn selected_paths(&self) -> Vec<PathBuf> {
         let Some(ui) = &self.ui else { return vec![] };
-        let Ok(idx) = self.index.read() else { return vec![] };
+        // (Results of an earlier index would name other files.)
+        let Some(idx) = self.index.read().ok().filter(|i| i.epoch == self.results_epoch) else { return vec![] };
         ui.list.selected().into_iter().filter_map(|r| self.results.get(r as usize)).map(|i| idx.path(*i)).collect()
     }
 
-    fn open(&self, w: Win, folder: bool) {
+    fn open(&self, folder: bool) {
         for p in self.selected_paths().into_iter().take(10) {
-            if folder {
-                let _ = lbf_win::process::shell_execute(Some(w.hwnd), "open", "explorer.exe", &[format!("/select,{}", p.display())]);
+            let there = p.symlink_metadata().is_ok();
+            if !there {
+                if let Some(ui) = &self.ui {
+                    ui.status.set_text(&tr_args("gone", &[("path", Arg::from(lbf_i18n::ltr(&p.display().to_string())))]));
+                }
+            } else if folder {
+                lbf_win::fileinfo::reveal(&p);
             } else {
                 let _ = lbf_win::process::open_with_shell(&p.display().to_string());
             }
@@ -332,8 +382,8 @@ impl App {
         }
         let refs: Vec<tray::MenuItem> = items.iter().map(|i| i.as_ref().map(|(id, s)| (*id, s.as_str()))).collect();
         match tray::popup_menu(w.hwnd, &refs) {
-            Some(M_OPEN) => self.open(w, false),
-            Some(M_FOLDER) => self.open(w, true),
+            Some(M_OPEN) => self.open(false),
+            Some(M_FOLDER) => self.open(true),
             Some(M_COPY_PATH) => self.copy_paths(w, false),
             Some(M_COPY_NAME) => self.copy_paths(w, true),
             Some(M_GLANCE) => {
@@ -406,21 +456,26 @@ impl App {
             Some(h) => format!("{}\t{}", tr("menu-show"), h.label()),
             None => tr("menu-show"),
         };
-        let items = [
+        let service = crate::service::is_installed();
+        let mut items = vec![
             Some((M_SHOW, show)),
             Some((M_REBUILD, tr("menu-rebuild"))),
-            Some((M_SERVICE, check(crate::service::is_installed(), tr("menu-service")))),
             None,
             Some((M_AUTOSTART, check(Self::autostart_enabled(), tr("menu-autostart")))),
             Some((M_ABOUT, tr("menu-about"))),
             Some((M_EXIT, tr("menu-exit"))),
         ];
+        if service || self.settings.offer_service {
+            items.insert(2, Some((M_SERVICE, check(service, tr("menu-service")))));
+        }
         let refs: Vec<tray::MenuItem> = items.iter().map(|i| i.as_ref().map(|(id, s)| (*id, s.as_str()))).collect();
         match tray::popup_menu(w.hwnd, &refs) {
             Some(M_SHOW) => self.show(w),
             Some(M_REBUILD) => {
-                self.ready = false;
-                self.start_index(w, false);
+                if self.building.is_none() {
+                    self.ready = false;
+                    self.start_index(w, false);
+                }
             }
             Some(M_AUTOSTART) => Self::set_autostart(!Self::autostart_enabled()),
             Some(M_SERVICE) => self.service_setup(w),
@@ -486,7 +541,7 @@ impl Handler for App {
                 }
                 // SAFETY: key-state query.
                 let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
-                self.open(w, ctrl);
+                self.open(ctrl);
             }
             2 => w.set_visible(false),
             _ => {}
@@ -501,13 +556,10 @@ impl Handler for App {
             LVN_GETDISPINFOW => {
                 if let Ok(idx) = self.index.read() {
                     ListView::fill_dispinfo(lparam, |row, col| {
-                        let Some(&i) = self.results.get(row) else { return String::new() };
-                        if i as usize >= idx.entries.len() {
-                            return String::new();
-                        }
+                        let Some(&i) = self.results.get(row).filter(|_| idx.epoch == self.results_epoch) else { return String::new() };
                         let e = &idx.entries[i as usize];
                         match col {
-                            0 => idx.name(i).to_string(),
+                            0 => lbf_i18n::ltr(idx.name(i)),
                             1 => lbf_i18n::ltr(&idx.folder_of(i).display().to_string()),
                             2 if e.flags & DIR == 0 => format_size(e.size),
                             3 => format_date(e.mtime),
@@ -518,7 +570,7 @@ impl Handler for App {
                 Some(LRESULT(0))
             }
             NM_DBLCLK => {
-                self.open(w, false);
+                self.open(false);
                 Some(LRESULT(0))
             }
             NM_RCLICK => {
@@ -531,7 +583,7 @@ impl Handler for App {
                 // SAFETY: key-state query.
                 let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
                 match (vk, ctrl) {
-                    (0x0D, c) => self.open(w, c),
+                    (0x0D, c) => self.open(c),
                     (0x43, true) => self.copy_paths(w, false),
                     _ => {}
                 }
@@ -549,9 +601,15 @@ impl Handler for App {
         }
     }
 
-    fn on_timer(&mut self, _w: Win, _id: usize) {
+    fn on_timer(&mut self, w: Win, _id: usize) {
+        // Changes were lost, or the index is full of deleted entries: build it again, but not all the time.
+        let lost = self.watch.lost.load(Ordering::Relaxed) != self.seen_lost;
+        let stale = || self.index.read().is_ok_and(|i| i.entries.len() > i.live + i.live / 4 + 200_000);
+        if self.building.is_none() && self.built.is_some_and(|t| t.elapsed().as_secs() >= 30) && (lost || stale()) {
+            self.start_index(w, false);
+        }
         // Live changes: refresh the current query (cheap) when the index changed.
-        let c = self.changes.load(Ordering::Relaxed);
+        let c = self.watch.changes.load(Ordering::Relaxed);
         if c != self.seen_changes {
             self.seen_changes = c;
             if self.ui.as_ref().is_some_and(|u| !u.search.text().is_empty()) {
@@ -564,31 +622,19 @@ impl Handler for App {
     fn on_app(&mut self, w: Win, msg: u32, wparam: WPARAM, lparam: LPARAM) {
         match msg {
             MSG_INDEX => {
-                // SAFETY: MSG_INDEX is only posted with (Index, bool).
-                let (idx, complete) = unsafe { lbf_ui::post::take::<(Index, bool)>(lparam) };
-                if let Ok(mut cur) = self.index.write() {
-                    *cur = idx;
-                }
                 index::release_free_memory();
                 self.results.clear();
                 if let Some(ui) = &self.ui {
                     ui.list.set_item_count(0);
                 }
-                if complete {
+                if wparam.0 == 1 {
                     self.ready = true;
                     self.ready_flag.store(true, Ordering::Relaxed);
                     self.building = None;
-                    if !self.watching {
-                        self.watching = true;
-                        for r in self.roots.clone() {
-                            let (i, c, o) = (Arc::clone(&self.index), Arc::clone(&self.changes), Arc::clone(&self.overflow));
-                            std::thread::spawn(move || watcher::watch(r, i, c, o));
-                        }
-                    }
+                    self.built = Some(Instant::now());
                 }
                 self.search();
                 self.update_status();
-                let _ = (w, self.custom_roots);
             }
             MSG_INDEX_SHARED => {
                 index::release_free_memory();
@@ -598,13 +644,6 @@ impl Handler for App {
                 }
                 self.ready = true;
                 self.filling = true;
-                if !self.watching {
-                    self.watching = true;
-                    for r in self.roots.clone() {
-                        let (i, c, o) = (Arc::clone(&self.index), Arc::clone(&self.changes), Arc::clone(&self.overflow));
-                        std::thread::spawn(move || watcher::watch(r, i, c, o));
-                    }
-                }
                 self.search();
                 self.update_status();
             }
@@ -612,19 +651,23 @@ impl Handler for App {
                 self.ready_flag.store(true, Ordering::Relaxed);
                 self.filling = false;
                 self.building = None;
+                self.built = Some(Instant::now());
                 self.search();
                 self.update_status();
             }
             MSG_REBUILD => {
-                self.ready = false;
-                self.start_index(w, false);
+                if self.building.is_none() {
+                    self.ready = false;
+                    self.start_index(w, false);
+                }
             }
             MSG_START => {
                 // Other tools (LBF Files) search through this index.
                 if self.ipc_stop.is_none() {
                     self.ipc_stop = Some(crate::ipc::start(Arc::clone(&self.index), Arc::clone(&self.ready_flag)));
                 }
-                for c in HOTKEYS {
+                // Automated tests must not take hotkeys away from whoever is using the machine.
+                for c in HOTKEYS.iter().filter(|_| !window::no_activate()) {
                     if let Some(h) = Hotkey::parse(c)
                         && hotkey::register(w.hwnd, HOTKEY_ID, h)
                     {
@@ -638,7 +681,7 @@ impl Handler for App {
                 };
                 self.tray = Some(TrayIcon::add(w.hwnd, 1, MSG_TRAY, window::app_icon(true, w.dpi()), &tip));
                 self.start_search_worker(w);
-                for c in LAUNCHER_HOTKEYS {
+                for c in LAUNCHER_HOTKEYS.iter().filter(|_| !window::no_activate()) {
                     if let Some(h) = Hotkey::parse(c).filter(|h| hotkey::register(w.hwnd, LAUNCHER_ID, *h)) {
                         self.launcher_hotkey = Some(h);
                         break;
@@ -652,10 +695,11 @@ impl Handler for App {
                 self.search();
             }
             MSG_RESULTS => {
-                // SAFETY: MSG_RESULTS is only posted with (u64, Vec<u32>, f64).
-                let (g, res, ms) = unsafe { lbf_ui::post::take::<(u64, Vec<u32>, f64)>(lparam) };
+                // SAFETY: MSG_RESULTS is only posted with (u64, u64, Vec<u32>, f64).
+                let (g, epoch, res, ms) = unsafe { lbf_ui::post::take::<(u64, u64, Vec<u32>, f64)>(lparam) };
                 if g == self.generation.load(Ordering::Relaxed) {
                     self.results = res;
+                    self.results_epoch = epoch;
                     self.last_ms = ms;
                     if let Some(ui) = &self.ui {
                         ui.list.set_item_count(self.results.len());

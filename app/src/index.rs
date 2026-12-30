@@ -40,6 +40,10 @@ pub struct Index {
     pub children: HashMap<u32, Vec<u32>>,
     pub roots: Vec<(PathBuf, u32)>,
     pub live: usize,
+    /// Path prefixes that are left out, in lower case.
+    pub exclude: Vec<String>,
+    /// Which index this is: row numbers of an earlier one mean other files.
+    pub epoch: u64,
     /// Grow buffers in small steps (set once an index is built or loaded).
     pub tight: bool,
 }
@@ -111,9 +115,15 @@ impl Index {
         }
     }
 
+    /// Is `path` below (or equal to) an excluded folder?
+    pub fn excluded(&self, path: &Path) -> bool {
+        !self.exclude.is_empty() && is_excluded(&self.exclude, path)
+    }
+
     pub fn path(&self, mut i: u32) -> PathBuf {
         let mut parts = Vec::new();
-        while i != ROOT {
+        // (The limit only matters for a damaged index with a loop in it.)
+        while i != ROOT && parts.len() < 4096 {
             parts.push(self.name(i));
             i = self.entries[i as usize].parent;
         }
@@ -159,10 +169,22 @@ impl Index {
             if name == "\\" {
                 continue;
             }
-            let f = fold(&name);
-            cur = *self.children.get(&cur)?.iter().find(|k| self.entries[**k as usize].flags & DELETED == 0 && self.folded_name(**k) == f)?;
+            cur = self.child(cur, &name)?;
         }
         Some(cur)
+    }
+
+    /// The entry called `name` in folder `parent`. Only capital and small letters are treated alike, as Windows does:
+    /// "resume" and "résumé" are found by the same search, but are two files.
+    pub fn child(&self, parent: u32, name: &str) -> Option<u32> {
+        let kids = self.children.get(&parent)?;
+        let live = |k: &&u32| self.entries[**k as usize].flags & DELETED == 0;
+        if let Some(k) = kids.iter().filter(live).find(|k| self.name(**k) == name) {
+            return Some(*k);
+        }
+        let lower = name.to_lowercase();
+        let f = fold(name);
+        kids.iter().filter(live).find(|k| self.folded_name(**k) == f && self.name(**k).to_lowercase() == lower).copied()
     }
 
     pub fn remove(&mut self, i: u32) {
@@ -260,13 +282,17 @@ impl Index {
         let names = String::from_utf8(take(nl)?.to_vec()).ok()?;
         let fl = u64_(take(8)?) as usize;
         let folded = String::from_utf8(take(fl)?.to_vec()).ok()?;
-        if entries.iter().any(|e| {
-            e.name_off as usize + e.name_len as usize > names.len()
-                || e.fold_off as usize + e.fold_len as usize > if e.flags & SAME != 0 { names.len() } else { folded.len() }
-        }) {
+        // A damaged file (power failure) must not bring the program down at every start.
+        let slice = |s: &str, off: u32, len: u16| s.get(off as usize..off as usize + len as usize).is_some();
+        let sound = |e: &Entry| {
+            slice(&names, e.name_off, e.name_len)
+                && slice(if e.flags & SAME != 0 { &names } else { &folded }, e.fold_off, e.fold_len)
+                && (e.parent == ROOT || (e.parent as usize) < n)
+        };
+        if !entries.iter().all(sound) || roots.iter().any(|(_, i)| *i as usize >= n) {
             return None;
         }
-        let mut idx = Index { entries, names, folded, children: HashMap::new(), roots, live: 0, tight: true };
+        let mut idx = Index { entries, names, folded, children: HashMap::new(), roots, live: 0, tight: true, ..Default::default() };
         idx.rebuild_children();
         Some(idx)
     }
@@ -279,6 +305,7 @@ pub struct BuildProgress {
     pub cancel: AtomicBool,
 }
 
+/// Attributes, size and time.
 pub fn stat(p: &Path) -> Option<(u32, u64, u64)> {
     let w = lbf_win::wide::wide_path(p);
     let mut d = WIN32_FILE_ATTRIBUTE_DATA::default();
@@ -286,10 +313,19 @@ pub fn stat(p: &Path) -> Option<(u32, u64, u64)> {
     unsafe { GetFileAttributesExW(PCWSTR(w.as_ptr()), GetFileExInfoStandard, &mut d as *mut _ as *mut _).ok()? };
     let size = ((d.nFileSizeHigh as u64) << 32) | d.nFileSizeLow as u64;
     let mtime = ((d.ftLastWriteTime.dwHighDateTime as u64) << 32) | d.ftLastWriteTime.dwLowDateTime as u64;
-    Some((if d.dwFileAttributes & 0x10 != 0 { DIR } else { 0 }, size, mtime))
+    Some((d.dwFileAttributes, size, mtime))
 }
 
-fn list_dir(dir: &Path) -> Option<Vec<(String, u32, u64, u64)>> {
+/// Name, attributes, size and time of an entry.
+pub type Listed = (String, u32, u64, u64);
+
+/// Is `path` below (or equal to) one of `prefixes` (lower case)?
+fn is_excluded(prefixes: &[String], path: &Path) -> bool {
+    let p = path.to_string_lossy().to_lowercase();
+    prefixes.iter().any(|x| p.strip_prefix(x.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('\\')))
+}
+
+pub fn list_dir(dir: &Path) -> Option<Vec<Listed>> {
     let pattern = lbf_win::wide::wide_path(&dir.join("*"));
     let mut data = WIN32_FIND_DATAW::default();
     // SAFETY: FindFirstFileExW with a NUL-terminated pattern; the handle is closed below.
@@ -333,7 +369,7 @@ pub fn build(roots: &[PathBuf], exclude: &[String], threads: usize, progress: &B
             q.0.push((i, r.clone()));
         }
     }
-    let excluded: Vec<String> = exclude.iter().map(|e| e.to_ascii_lowercase()).collect();
+    let excluded = lower_prefixes(exclude);
     let wake = Condvar::new();
     std::thread::scope(|s| {
         for _ in 0..threads.max(1) {
@@ -371,8 +407,7 @@ pub fn build(roots: &[PathBuf], exclude: &[String], threads: usize, progress: &B
                             ix.entries.push(e);
                             if is_dir && attr & 0x400 == 0 {
                                 let p = dir.join(&n);
-                                let pl = p.display().to_string().to_ascii_lowercase();
-                                if !excluded.iter().any(|x| pl.starts_with(x)) {
+                                if excluded.is_empty() || !is_excluded(&excluded, &p) {
                                     subdirs.push((i, p));
                                 }
                             }
@@ -393,8 +428,13 @@ pub fn build(roots: &[PathBuf], exclude: &[String], threads: usize, progress: &B
     ix.names.shrink_to_fit();
     ix.folded.shrink_to_fit();
     ix.tight = true;
+    ix.exclude = excluded;
     ix.rebuild_children();
     ix
+}
+
+pub fn lower_prefixes(exclude: &[String]) -> Vec<String> {
+    exclude.iter().map(|e| e.trim_end_matches('\\').to_lowercase()).filter(|e| !e.is_empty()).collect()
 }
 
 /// All fixed drives (C:\, D:\, …).
@@ -523,5 +563,65 @@ mod fill_tests {
         let got: Vec<(u64, u64)> = shared.read().unwrap().entries.iter().map(key).collect();
         // Every file and folder below the root has its details back (the root itself has none).
         assert_eq!(&got[1..], &want[1..]);
+    }
+}
+
+#[cfg(test)]
+mod twin_tests {
+    use super::*;
+
+    #[test]
+    fn names_that_only_fold_alike_are_different_files() {
+        let mut ix = Index::default();
+        let r = ix.push(ROOT, "C:", DIR, 0, 0);
+        ix.roots.push((PathBuf::from("C:"), r));
+        let a = ix.push(r, "Résumé.docx", 0, 1, 1);
+        let b = ix.push(r, "resume.docx", 0, 2, 2);
+        let k = ix.push(r, "كتاب.txt", 0, 3, 3); // Arabic kaf
+        assert_eq!(ix.lookup(Path::new(r"C:\RESUME.DOCX")), Some(b));
+        assert_eq!(ix.lookup(Path::new(r"c:\RÉSUMÉ.docx")), Some(a));
+        assert_eq!(ix.lookup(Path::new(r"C:\کتاب.txt")), None, "Persian keheh: another file");
+        assert_eq!(ix.lookup(Path::new(r"C:\كتاب.txt")), Some(k));
+    }
+
+    #[test]
+    fn a_damaged_snapshot_is_refused_or_harmless() {
+        let (root, idx) = tests::sample();
+        let mut good = Vec::new();
+        idx.write_to(&mut good).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as usize
+        };
+        for _ in 0..20_000 {
+            let mut d = good.clone();
+            for _ in 0..1 + rnd() % 3 {
+                let at = rnd() % d.len();
+                d[at] = rnd() as u8;
+            }
+            if let Some(ix) = Index::from_bytes(&d) {
+                for i in 0..ix.entries.len() as u32 {
+                    let _ = (ix.name(i).len(), ix.folded_name(i).len(), ix.path(i));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn excluding_a_folder_leaves_its_neighbours() {
+        let root = std::env::temp_dir().join(format!("lbffind-excl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for d in ["temp", "template"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+            std::fs::write(root.join(d).join("x.txt"), "x").unwrap();
+        }
+        let p = BuildProgress { items: AtomicU64::new(0), cancel: AtomicBool::new(false) };
+        let ix = build(std::slice::from_ref(&root), &[root.join("Temp").display().to_string()], 2, &p, (0, 0, 0));
+        assert!(ix.lookup(&root.join("template/x.txt")).is_some() && ix.lookup(&root.join("temp/x.txt")).is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
