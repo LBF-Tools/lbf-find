@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.1 — unreleased
+
+- The menu of the tray icon opened a second time when it was closed.
+- The tray icon disappeared for good when Explorer restarted.
+- A damaged settings file is kept as `settings.toml.broken`, and settings survive a power cut.
+- The selected row of a dark list can be seen while the keyboard is in the search box.
+
 ## 0.1.0 — 2026-12-30
 
 - Query service for other tools (`lbf_ipc::find`: search under a folder, folder sizes) while LBF Find runs.
