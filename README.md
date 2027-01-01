@@ -28,7 +28,7 @@ about 5–20 ms.
 - The first index is built by a parallel directory walk (~1.6 M items in ~8–13 s on an NVMe drive), kept current with
   change notifications, and snapshotted to disk so the next start shows results immediately while it re-checks in the
   background.
-- Memory: about 120 bytes per indexed item (≈ 190 MB for 1.6 M items); the window itself uses ~2 MB.
+- Memory: about 120 bytes per indexed item (≈ 190 MB for 1.6 M items); the window itself uses ~3 MB.
 
 ### Launcher (Alt+Space)
 A second hotkey opens a one-line launcher: **apps** (classic and Store), **Settings pages** (English or Persian
