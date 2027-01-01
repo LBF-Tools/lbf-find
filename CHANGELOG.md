@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.1 — unreleased
+## 0.1.1 — 2027-01-01
 
 - The menu of the tray icon opened a second time when it was closed.
 - The tray icon disappeared for good when Explorer restarted.
